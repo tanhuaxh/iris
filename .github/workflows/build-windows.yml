@@ -1,0 +1,243 @@
+name: Build Windows package (unsigned)
+'on':
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Workspace version (must equal Cargo.toml, e.g. 0.0.21)
+        required: true
+        default: 0.0.21
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  CARGO_INCREMENTAL: '0'
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  resolve:
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      mode: ${{ steps.meta.outputs.mode }}
+      publish: ${{ steps.meta.outputs.publish }}
+      sha: ${{ steps.meta.outputs.sha }}
+      save_cache: ${{ steps.meta.outputs.save_cache }}
+      deps_hash: ${{ steps.deps.outputs.deps_hash }}
+      rust_registry_hash: ${{ steps.deps.outputs.rust_registry_hash }}
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+    - name: Compute external dependency cache hashes
+      id: deps
+      shell: bash
+      run: python3 -B scripts/ci-deps-hash.py --github-output "$GITHUB_OUTPUT"
+    - name: Resolve package version, signing mode, and release gate
+      id: meta
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_MODE: local
+        INPUT_PUBLISH: 'false'
+        HAS_WIN_PFX: ${{ secrets.IRIS_WINDOWS_PFX_BASE64 != '' }}
+        HAS_MAC_P12: ${{ secrets.IRIS_MAC_P12_BASE64 != '' }}
+        HAS_APPLE_ID: ${{ secrets.IRIS_APPLE_ID != '' }}
+        HAS_APPLE_PW: ${{ secrets.IRIS_APPLE_APP_PASSWORD != '' }}
+        HAS_TEAM_ID: ${{ secrets.IRIS_APPLE_TEAM_ID != '' }}
+      run: |
+        set -euo pipefail
+        CARGO_VER="$(python3 -B -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')"
+        if [[ "${GITHUB_REF:-}" == refs/tags/v0.0.* ]]; then
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$VERSION" != "$CARGO_VER" ]]; then
+            echo "Tag version ($VERSION) does not match Cargo.toml workspace version ($CARGO_VER)" >&2
+            exit 1
+          fi
+          if [[ "$HAS_WIN_PFX" == "true" && "$HAS_MAC_P12" == "true" && "$HAS_APPLE_ID" == "true" && "$HAS_APPLE_PW" == "true" && "$HAS_TEAM_ID" == "true" ]]; then
+            MODE="release"
+          else
+            MODE="local"
+          fi
+          PUBLISH="true"
+        else
+          VERSION="$INPUT_VERSION"
+          if [[ "$VERSION" != "$CARGO_VER" ]]; then
+            echo "Input version ($VERSION) does not match Cargo.toml workspace version ($CARGO_VER)" >&2
+            exit 1
+          fi
+          MODE="$INPUT_MODE"
+          PUBLISH="${INPUT_PUBLISH:-false}"
+        fi
+        SHA="$(git rev-parse HEAD)"
+        # Only save shared release caches on main; tag-scoped caches cannot be read by future tags.
+        SAVE_CACHE="false"
+        if [[ "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
+          SAVE_CACHE="true"
+        fi
+        {
+          echo "version=$VERSION"
+          echo "mode=$MODE"
+          echo "publish=$PUBLISH"
+          echo "sha=$SHA"
+          echo "save_cache=$SAVE_CACHE"
+        } >> "$GITHUB_OUTPUT"
+    - name: Enforce release gate
+      if: steps.meta.outputs.publish == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        HAS_UPDATE_KEY: ${{ secrets.IRIS_UPDATE_SIGNING_KEY != '' }}
+        VERSION: ${{ steps.meta.outputs.version }}
+        SHA: ${{ steps.meta.outputs.sha }}
+      run: |
+        set -euo pipefail
+        if [[ "$HAS_UPDATE_KEY" != "true" ]]; then
+          echo "IRIS_UPDATE_SIGNING_KEY is required for publishing" >&2
+          exit 1
+        fi
+        if ! TAG_SHA=$(git rev-parse --verify "refs/tags/v${VERSION}^{commit}") || [[ "$TAG_SHA" != "$SHA" ]]; then
+          echo "Tag v$VERSION must exist and point to $SHA (for a manual run, start this workflow from the tag)" >&2
+          exit 1
+        fi
+        if ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/main; then
+          echo "$SHA must be an ancestor of origin/main" >&2
+          exit 1
+        fi
+        python3 -B scripts/release/check-release-gate.py checks --repo "$GITHUB_REPOSITORY" --sha "$SHA"
+  official-plugins:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+    - name: Rebuild official Wasm plugins in pinned linux/amd64 container and verify byte-for-byte
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -B scripts/build-official-plugins.py --container --verify-embedded --output "$RUNNER_TEMP/official-plugins"
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: verified-official-plugins
+        path: |
+          ${{ runner.temp }}/official-plugins/index.json
+          ${{ runner.temp }}/official-plugins/*.irisplugin
+        if-no-files-found: error
+        retention-days: 7
+  rust-source:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    env:
+      IRIS_PACKAGE_VERSION: ${{ needs.resolve.outputs.version }}
+      IRIS_PACKAGE_MODE: ${{ needs.resolve.outputs.mode }}
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: '3.12'
+    - name: Restore cargo-deny binary
+      id: deny-cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      with:
+        path: ~/.cargo/bin/cargo-deny
+        key: iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+    - name: Install Rust toolchain and license gate
+      shell: bash
+      run: |
+        set -euo pipefail
+        rustup toolchain install 1.100.0 --profile minimal
+        rustup default 1.100.0
+        if ! command -v cargo-deny >/dev/null 2>&1 || [[ "$(cargo-deny --version 2>/dev/null || true)" != "cargo-deny 0.22.0" ]]; then
+          cargo install --force cargo-deny --version 0.22.0 --locked
+        fi
+    - name: Save cargo-deny binary
+      if: needs.resolve.outputs.save_cache == 'true' && steps.deny-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+      with:
+        path: ~/.cargo/bin/cargo-deny
+        key: iris-cargo-deny-0.22.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+    - name: Restore Cargo registry for vendoring
+      id: registry-cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.rust_registry_hash }}
+        restore-keys: |
+          iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-
+          iris-rust-source-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+    - name: Collect verified Rust notices and corresponding source archive
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -B scripts/release/package.py --output "$RUNNER_TEMP/rust-source" --version "$IRIS_PACKAGE_VERSION" --mode "$IRIS_PACKAGE_MODE" --prepare-rust-only
+        tar -C "$RUNNER_TEMP/rust-source" -cf "$RUNNER_TEMP/rust-source.tar" unsigned package-checkpoint.json
+    - name: Save Cargo registry for vendoring
+      if: needs.resolve.outputs.save_cache == 'true' && steps.registry-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: iris-rust-source-registry-v2-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.rust_registry_hash }}
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: verified-rust-source
+        path: ${{ runner.temp }}/rust-source.tar
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 7
+  media-windows-x86_64:
+    needs: resolve
+    uses: ./.github/workflows/media-sdk.yml
+    with:
+      target: windows-x86_64
+      runner: ubuntu-24.04
+  compile-windows-x86_64:
+    needs:
+    - resolve
+    - media-windows-x86_64
+    uses: ./.github/workflows/release-compile.yml
+    with:
+      target: windows-x86_64
+      runner: windows-2025
+      rust: x86_64-pc-windows-msvc
+      version: ${{ needs.resolve.outputs.version }}
+      mode: ${{ needs.resolve.outputs.mode }}
+      defer_media_verify: false
+      deps_hash: ${{ needs.resolve.outputs.deps_hash }}
+      save_cache: ${{ needs.resolve.outputs.save_cache == 'true' }}
+  package-windows-x86_64:
+    needs:
+    - resolve
+    - official-plugins
+    - rust-source
+    - media-windows-x86_64
+    - compile-windows-x86_64
+    uses: ./.github/workflows/release-package.yml
+    with:
+      target: windows-x86_64
+      runner: windows-2025
+      version: ${{ needs.resolve.outputs.version }}
+      mode: ${{ needs.resolve.outputs.mode }}
+    secrets:
+      IRIS_WINDOWS_PFX_BASE64: ${{ secrets.IRIS_WINDOWS_PFX_BASE64 }}
+      IRIS_WINDOWS_PFX_PASSWORD: ${{ secrets.IRIS_WINDOWS_PFX_PASSWORD }}
+      IRIS_TIMESTAMP_URL: ${{ secrets.IRIS_TIMESTAMP_URL }}
