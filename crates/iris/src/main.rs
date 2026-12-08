@@ -29,13 +29,15 @@ use iris_core::{logging, media_uri::MediaUri, player::Session};
 
 fn cli_help(locale: UiLocale) -> &'static str {
     locale.pick(
-        "Iris 照片 / 视频播放器\n用法：iris [--] [本地文件或文件夹…]\n  --version  显示版本\n  --help     显示本说明\n  --check-plugin-runtime  校验内嵌 Wasm 运行时",
-        "Iris Photo / Video Player\nUsage: iris [--] [local files or folders...]\n  --version               Show version\n  --help                  Show this help message\n  --check-plugin-runtime  Verify embedded Wasm runtime",
+        "Iris 照片 / 视频播放器\n用法：iris [--new-window] [--] [本地文件或文件夹…]\n  -n, --new-window  在新窗口中打开（不转发给已运行的实例）\n  --version  显示版本\n  --help     显示本说明\n  --check-plugin-runtime  校验内嵌 Wasm 运行时",
+        "Iris Photo / Video Player\nUsage: iris [--new-window] [--] [local files or folders...]\n  -n, --new-window        Open in a new window instead of the running instance\n  --version               Show version\n  --help                  Show this help message\n  --check-plugin-runtime  Verify embedded Wasm runtime",
     )
 }
 
 enum Invocation {
     Open(Vec<PathBuf>),
+    /// `--new-window`: run as an extra window beside the running instance.
+    OpenNewWindow(Vec<PathBuf>),
     Help,
     Version,
     CheckPluginRuntime,
@@ -79,10 +81,15 @@ fn parse_args(
     }
 
     let mut literal = false;
+    let mut new_window = false;
     let mut paths = Vec::new();
     for arg in args {
         if !literal && arg == "--" {
             literal = true;
+            continue;
+        }
+        if !literal && (arg == "--new-window" || arg == "-n") {
+            new_window = true;
             continue;
         }
         if arg.is_empty() {
@@ -109,7 +116,11 @@ fn parse_args(
         };
         paths.push(path);
     }
-    Ok(Invocation::Open(paths))
+    Ok(if new_window {
+        Invocation::OpenNewWindow(paths)
+    } else {
+        Invocation::Open(paths)
+    })
 }
 
 fn print_cli_line(line: std::fmt::Arguments<'_>) -> ExitCode {
@@ -128,8 +139,9 @@ fn print_cli_line(line: std::fmt::Arguments<'_>) -> ExitCode {
 
 fn main() -> ExitCode {
     let cli_locale = resolve_locale(AppLocale::System, platform::system_locale_tag().as_deref());
-    let initial = match parse_args(std::env::args_os().skip(1), cli_locale) {
-        Ok(Invocation::Open(paths)) => paths,
+    let (initial, new_window) = match parse_args(std::env::args_os().skip(1), cli_locale) {
+        Ok(Invocation::Open(paths)) => (paths, false),
+        Ok(Invocation::OpenNewWindow(paths)) => (paths, true),
         Ok(Invocation::Help) => return print_cli_line(format_args!("{}", cli_help(cli_locale))),
         Ok(Invocation::Version) => {
             return print_cli_line(format_args!("Iris {}", env!("CARGO_PKG_VERSION")));
@@ -172,7 +184,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    run(initial, cli_locale)
+    if new_window {
+        iris_base::instance_role::mark_secondary();
+    }
+    run(initial, cli_locale, new_window)
 }
 
 #[cfg(target_os = "windows")]
@@ -276,7 +291,20 @@ fn resolve_window_placement<Id: Copy>(
     (window_bounds, display_id)
 }
 
-fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
+/// Shifts an extra window down and right so it does not sit exactly on top of the first.
+/// The step comes from `seed` (the process id), so several extra windows fan out.
+fn cascade_window(bounds: WindowBounds, seed: u32) -> WindowBounds {
+    let WindowBounds::Windowed(b) = bounds else {
+        return bounds;
+    };
+    let shift = px(28. * (seed % 8 + 1) as f32);
+    WindowBounds::Windowed(Bounds::new(
+        point(b.origin.x + shift, b.origin.y + shift),
+        b.size,
+    ))
+}
+
+fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale, new_window: bool) -> ExitCode {
     // This variable makes GPUI draw into an opaque swap chain, which hides
     // the video layer underneath (docs/ARCHITECTURE.md).
     #[cfg(target_os = "windows")]
@@ -287,17 +315,24 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
     #[cfg(target_os = "windows")]
     let (_instance, mut instance_rx) = {
         let (tx, rx) = futures::channel::mpsc::channel::<instance::OpenRequest>(0);
-        match instance::claim(&initial, tx) {
-            instance::Claim::Primary(guard) => (guard, rx),
-            instance::Claim::Forwarded => return ExitCode::SUCCESS,
-            instance::Claim::Rejected => {
-                attach_parent_console(true);
-                let msg = _cli_locale.pick(
-                    "无法将打开请求交给正在运行的实例",
-                    "Failed to forward open request to running instance",
-                );
-                let _ = writeln!(io::stderr(), "Iris: {msg}");
-                return ExitCode::FAILURE;
+        if new_window {
+            // An extra window neither forwards to nor takes over the single-instance
+            // slot: later plain launches keep going to the first window.
+            drop(tx);
+            (None, rx)
+        } else {
+            match instance::claim(&initial, tx) {
+                instance::Claim::Primary(guard) => (Some(guard), rx),
+                instance::Claim::Forwarded => return ExitCode::SUCCESS,
+                instance::Claim::Rejected => {
+                    attach_parent_console(true);
+                    let msg = _cli_locale.pick(
+                        "无法将打开请求交给正在运行的实例",
+                        "Failed to forward open request to running instance",
+                    );
+                    let _ = writeln!(io::stderr(), "Iris: {msg}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
     };
@@ -379,8 +414,16 @@ fn run(initial: Vec<PathBuf>, _cli_locale: UiLocale) -> ExitCode {
             .map(|d| (d.id(), d.bounds()))
             .collect();
         let primary = cx.primary_display().map(|d| (d.id(), d.bounds()));
-        let (window_bounds, display_id) =
-            resolve_window_placement(startup.initial_window_state(), &displays, primary);
+        let mut initial_state = startup.initial_window_state();
+        if new_window {
+            // Never open maximized or fullscreen over the first window.
+            initial_state.mode = InitialWindowMode::Windowed;
+        }
+        let (mut window_bounds, display_id) =
+            resolve_window_placement(initial_state, &displays, primary);
+        if new_window {
+            window_bounds = cascade_window(window_bounds, std::process::id());
+        }
 
         let traffic_light_position = platform::IS_MACOS.then(|| {
             let tb_h = f32::from(initial_tokens.titlebar_h);
@@ -487,6 +530,47 @@ mod tests {
             panic!("empty CLI arg must not fail");
         };
         assert!(empty_skipped.is_empty());
+    }
+
+    #[test]
+    fn new_window_flag_is_recognised_only_before_the_literal_marker() {
+        let parse =
+            |args: &[&str]| parse_args(args.iter().copied().map(OsString::from), UiLocale::ZhHans);
+        let Ok(Invocation::OpenNewWindow(paths)) = parse(&["--new-window", "a.mp4"]) else {
+            panic!("--new-window must select a new window");
+        };
+        assert_eq!(paths, vec![PathBuf::from("a.mp4")]);
+        assert!(matches!(
+            parse(&["-n"]),
+            Ok(Invocation::OpenNewWindow(p)) if p.is_empty()
+        ));
+        let Ok(Invocation::Open(literal)) = parse(&["--", "-n"]) else {
+            panic!("-n after -- is a file name");
+        };
+        assert_eq!(literal, vec![PathBuf::from("-n")]);
+        assert!(parse(&["--new-window", "--help"]).is_err());
+    }
+
+    #[test]
+    fn extra_windows_cascade_only_when_windowed() {
+        let base = Bounds::new(point(px(100.), px(100.)), size(px(800.), px(600.)));
+        let WindowBounds::Windowed(moved) = super::cascade_window(WindowBounds::Windowed(base), 0)
+        else {
+            panic!("windowed stays windowed");
+        };
+        assert_eq!(moved.origin, point(px(128.), px(128.)));
+        assert_eq!(moved.size, base.size);
+        assert!(matches!(
+            super::cascade_window(WindowBounds::Maximized(base), 3),
+            WindowBounds::Maximized(b) if b == base
+        ));
+        // Different seeds fan out; the step wraps at 8.
+        let at = |seed| match super::cascade_window(WindowBounds::Windowed(base), seed) {
+            WindowBounds::Windowed(b) => b.origin,
+            _ => unreachable!(),
+        };
+        assert_ne!(at(1), at(2));
+        assert_eq!(at(1), at(9));
     }
 
     #[test]

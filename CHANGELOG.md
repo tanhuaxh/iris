@@ -6,6 +6,11 @@ All notable changes to Iris are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Added
+- **`--new-window` / `-n` extra player windows**: starts an independent process and window next to the running one instead of forwarding the files to it. The extra window opens windowed and cascaded, keeps its play queue in memory, does not take over the single-instance slot, and does not write the shutdown baseline (volume, speed, window geometry) back to `settings.conf`, so it cannot overwrite the first window's state. Resume progress and recent files keep using the existing cross-process `records.lock`.
+
 ## [v0.0.21] — 2026-12-07
 
 ### Changed

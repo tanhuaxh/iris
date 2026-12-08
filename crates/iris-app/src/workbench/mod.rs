@@ -313,6 +313,11 @@ impl WorkbenchController {
         speed: f64,
         window_state_to_save: Option<WindowStateSnapshot>,
     ) {
+        // An extra window (`--new-window`) holds a stale snapshot of `settings.conf`;
+        // writing it back would undo changes made in the first window.
+        if iris_base::instance_role::is_secondary() {
+            return;
+        }
         self.settings.volume = Some(volume.clamp(0., self.settings.max_volume()));
         if self.settings.remember_speed {
             self.settings.speed = Some(speed.clamp(MIN_SPEED, MAX_SPEED));

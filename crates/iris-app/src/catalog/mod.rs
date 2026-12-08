@@ -155,8 +155,11 @@ impl CatalogController {
     ) -> Self {
         let favorites = store.favorites();
         let favorite_count = favorites.len();
+        // An extra window (`--new-window`) keeps its own queue in memory: `queue.json`
+        // belongs to the first window and is last-writer-wins.
         let queue_store = store
             .backing_dir()
+            .filter(|_| !iris_base::instance_role::is_secondary())
             .map(|dir| QueueStore::load_from(&dir.join("queue.json")))
             .unwrap_or_else(QueueStore::in_memory);
         let queue = queue_store.to_play_queue();
